@@ -77,6 +77,9 @@ harvester_t harvesters[6] = {
     {.id = "pz03", .channel = ADC_CHANNEL_6, .is_pzt = true}
 };
 
+/* Global ADC Handle for optimized continuous reading */
+static adc_oneshot_unit_handle_t adc_global_handle = NULL;
+
 /* ===================== ADC & BATTERY ===================== */
 static bool adc_calibration_init(adc_unit_t unit, adc_channel_t channel, adc_atten_t atten, adc_cali_handle_t *out_handle) {
     adc_cali_handle_t handle = NULL;
@@ -93,22 +96,21 @@ static bool adc_calibration_init(adc_unit_t unit, adc_channel_t channel, adc_att
     return calibrated;
 }
 
-float read_adc_mv(adc_channel_t channel, adc_atten_t atten) {
-    adc_oneshot_unit_handle_t handle;
-    adc_oneshot_unit_init_cfg_t init_config = { .unit_id = ADC_UNIT_1 };
-    adc_oneshot_new_unit(&init_config, &handle);
+/* Optimized: Reuses the global handle initialized in app_main */
+float read_adc_mv_optimized(adc_channel_t channel, adc_atten_t atten) {
+    if (adc_global_handle == NULL) return 0.0f;
+
     adc_oneshot_chan_cfg_t config = { .bitwidth = ADC_BITWIDTH_DEFAULT, .atten = atten };
-    adc_oneshot_config_channel(handle, channel, &config);
+    adc_oneshot_config_channel(adc_global_handle, channel, &config);
 
     int adc_raw = 0;
-    adc_oneshot_read(handle, channel, &adc_raw);
+    adc_oneshot_read(adc_global_handle, channel, &adc_raw);
     
-    adc_oneshot_del_unit(handle);
-    return (float)(adc_raw * 1100) / 4095.0f; // Simple conversion for brevity
+    return (float)(adc_raw * 1100) / 4095.0f; // Simple conversion
 }
 
 float read_battery_level(float *out_voltage) {
-    float voltage_at_pin = read_adc_mv(ADC_CHANNEL_0, ADC_ATTEN_DB_12);
+    float voltage_at_pin = read_adc_mv_optimized(ADC_CHANNEL_0, ADC_ATTEN_DB_12);
     float battery_voltage = (voltage_at_pin / 1000.0f) * 4.703f;
     *out_voltage = battery_voltage;
     float percentage = (battery_voltage - 3.3f) * 100.0f / (4.2f - 3.3f);
@@ -135,28 +137,26 @@ float perform_wave_analysis() {
     float *vReal = (float *)malloc(WAVE_SAMPLE_COUNT * sizeof(float));
     if (!vReal) return 0;
     
-    // Simulate collection loop (stripped for code length, keep your logic here)
+    // Simulate collection loop 
     for (int i = 0; i < 100; i++) { esp_rom_delay_us(1000); } 
     
     // Placeholder for your DSP logic
     float peak_psd = 0.42f; 
 
-    // Read Harvesters
+    // Read Harvesters utilizando o método otimizado
     for (int i = 0; i < 6; i++) {
-        harvesters[i].voltage_mv = read_adc_mv(harvesters[i].channel, ADC_ATTEN_DB_6);
+        harvesters[i].voltage_mv = read_adc_mv_optimized(harvesters[i].channel, ADC_ATTEN_DB_6);
     }
 
     free(vReal);
     return peak_psd;
 }
 
-/* ===================== BLE LOGIC ===================== */
+/* ===================== BLE LOGIC FINAL ===================== */
 void ble_advertise_packet(ble_payload_t *payload) {
     struct ble_gap_adv_params adv_params = {0};
     struct ble_hs_adv_fields fields = {0};
 
-    // BLE Manufacturer data MUST start with a 2-byte Company ID.
-    // We will use 0xFFFF (internal/test ID).
     uint8_t mfg_buffer[sizeof(ble_payload_t) + 2];
     uint16_t company_id = 0xFFFF;
     
@@ -164,20 +164,28 @@ void ble_advertise_packet(ble_payload_t *payload) {
     memcpy(mfg_buffer + 2, payload, sizeof(ble_payload_t));
 
     fields.mfg_data = mfg_buffer;
-    fields.mfg_data_len = sizeof(mfg_buffer); // Now 17 bytes (2 ID + 15 data)
+    fields.mfg_data_len = sizeof(mfg_buffer); 
     
     fields.name = (uint8_t *)"OCEAN_BUI";
     fields.name_len = 9;
     fields.name_is_complete = 1;
 
+    // 1. Força a paragem da transmissão anterior para limpar o buffer do hardware
+    ble_gap_adv_stop();
+    vTaskDelay(pdMS_TO_TICKS(50)); // Pequeno intervalo síncrono para o controlador limpar o estado
+
+    // 2. Aplica os novos campos de dados
     ble_gap_adv_set_fields(&fields);
     
     adv_params.conn_mode = BLE_GAP_CONN_MODE_NON;
     adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
     
-    ble_gap_adv_start(ble_addr_type, NULL, 500, &adv_params, NULL, NULL); 
-    vTaskDelay(pdMS_TO_TICKS(550)); 
-    ble_gap_adv_stop();
+    // Configuração de intervalo rápido para garantir captação imediata pelo gateway
+    adv_params.itvl_min = BLE_GAP_ADV_ITVL_MS(100);
+    adv_params.itvl_max = BLE_GAP_ADV_ITVL_MS(150);
+
+    // 3. Inicia a nova transmissão contínua em background (BLE_HS_FOREVER)
+    ble_gap_adv_start(ble_addr_type, NULL, BLE_HS_FOREVER, &adv_params, NULL, NULL); 
 }
 
 void on_sync(void) {
@@ -190,7 +198,7 @@ void host_task(void *param) {
     nimble_port_freertos_deinit();
 }
 
-/* ===================== APP MAIN ===================== */
+/* ===================== APP MAIN FINAL ===================== */
 void app_main(void) {
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -200,19 +208,33 @@ void app_main(void) {
 
     rtc_store.bootCount++;
 
-    // 1. Initialize BLE Stack
-    nimble_port_init();
-    ble_hs_cfg.sync_cb = on_sync;
-    nimble_port_freertos_init(host_task);
+    // 1. Inicializar Unidade Global do ADC e efetuar leituras dos sensores PRIMEIRO
+    // Fazer a computação no início economiza energia, pois o rádio ainda está desligado.
+    adc_oneshot_unit_init_cfg_t init_config = { .unit_id = ADC_UNIT_1 };
+    adc_oneshot_new_unit(&init_config, &adc_global_handle);
 
-    // 2. Perform Analysis
     mpu_init(); 
     float peak_psd = perform_wave_analysis();
     float bat_v = 0;
     float bat_p = read_battery_level(&bat_v);
 
-    // 3. Send Data Packets
-    // Packet A: Energy Reading
+    // Fechar unidade do ADC para evitar qualquer conflito elétrico antes de ligar a RF
+    if (adc_global_handle != NULL) {
+        adc_oneshot_del_unit(adc_global_handle);
+        adc_global_handle = NULL;
+    }
+
+    // 2. Inicializar o Stack BLE NimBLE
+    nimble_port_init();
+    ble_hs_cfg.sync_cb = on_sync;
+    nimble_port_freertos_init(host_task);
+
+    // CORREÇÃO CRÍTICA: Aguarda a estabilização e ativação interna do controlador BLE
+    vTaskDelay(pdMS_TO_TICKS(800));
+
+    // 3. Transmissão Sequencial dos Pacotes no Ar
+    
+    // Pacote A: Leituras de Energia (Tipo 1)
     ble_payload_t p_energy = {
         .packet_type = TYPE_ENERGY,
         .buoy_id = BUOY_ID_SHORT,
@@ -220,9 +242,9 @@ void app_main(void) {
         .data2 = harvesters[3].voltage_mv  // PZ01
     };
     ble_advertise_packet(&p_energy);
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    vTaskDelay(pdMS_TO_TICKS(2500)); // Emite o Tipo 1 constantemente por 2.5s
 
-    // Packet B: Battery
+    // Pacote B: Estado de Bateria (Tipo 2)
     ble_payload_t p_batt = {
         .packet_type = TYPE_BATTERY,
         .buoy_id = BUOY_ID_SHORT,
@@ -230,18 +252,27 @@ void app_main(void) {
         .data2 = bat_v
     };
     ble_advertise_packet(&p_batt);
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    vTaskDelay(pdMS_TO_TICKS(2500)); // Substitui e emite o Tipo 2 por 2.5s
 
-    // Packet C: Wave Data
+    // Pacote C: Dados de Ondas (Tipo 3)
     ble_payload_t p_wave = {
         .packet_type = TYPE_WAVE,
         .buoy_id = BUOY_ID_SHORT,
         .data1 = peak_psd
     };
     ble_advertise_packet(&p_wave);
+    vTaskDelay(pdMS_TO_TICKS(2500)); // Substitui e emite o Tipo 3 por 2.5s
 
-    // 4. Shutdown BLE and Sleep
-    ESP_LOGI(TAG, "Broadcasting finished. Sleeping 60s.");
-    vTaskDelay(pdMS_TO_TICKS(500)); 
+    // 4. Encerrar o hardware de BLE de forma graciosa antes de desligar o chip
+    ESP_LOGI(TAG, "A desativar emissões de rádio BLE...");
+    ble_gap_adv_stop(); 
+    vTaskDelay(pdMS_TO_TICKS(100));
+    nimble_port_stop();
+    nimble_port_deinit();
+
+    vTaskDelay(pdMS_TO_TICKS(100)); // Margem para estabilização de barramento de energia do LDO
+
+    // 5. Entrar em Deep Sleep eficiente
+    ESP_LOGI(TAG, "Ciclo de transmissão concluído. Deep Sleep por 60s.");
     esp_deep_sleep(60 * 1000000);
 }
